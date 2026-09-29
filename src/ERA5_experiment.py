@@ -3,6 +3,7 @@ from qktf import qktf
 from QKTFlocal import QKTFlocal
 from QKTFglobal import QKTFglobal
 from glskf import GLSKF
+import pandas as pd
 import numpy as np
 import cupy as cp
 import time
@@ -77,7 +78,7 @@ def mask_construct(I, mask_original, seed, missing):
 
     return I_true, I_train, I_test, mask_train, mask_test
 
-def evalute_method(method, X, I,
+def evaluate_method(method, X, I,
                    mask_train, mask_test, missing,
                    runtime, tau,
                    M=None, Rtensor=None):
@@ -152,7 +153,78 @@ glskf_params = {
     "seed": seed, "epsilon": 1e-4
 }
 
+missingness = [0.3, 0.5, 0.7]
+all_rows = []
 
+for missing in missingness:
+    print(f"Missingness: {int(missing*100)}%")
+
+    I_true, I_train, I_test, mask_train, mask_test = mask_construct(I,
+                                                                    mask_original,
+                                                                    seed,
+                                                                    missing)
+    np.savez(f"results/ERA5_experiment_{int(100*missing)}.npz",
+             I_true=I_true, I_train=I_train, mask_train=mask_train, mask_test=mask_test)
+
+    I_train = cp.asarray(I_train)
+    I_true = cp.asarray(I_true)
+    mask_train = cp.asarray(mask_train)
+    mask_test = cp.asarray(mask_test)
+
+    assert int(mask_test.sum().item()) == int(round(missing*mask_original.sum()))
+
+    reset_seed(seed)
+    cp.cuda.Stream.null.Synchronize()
+    start = time.perf_counter()
+    qktf_x, qktf_rtensor, qktf_m = qktf(I_train.copy(), mask_train.copy(), **qktf_params)
+    cp.cuda.Stream.null.synchronize()
+    runtime = time.perf_counter() - start
+    
+    all_rows.append(evaluate_method(
+        "QKTF", qktf_x, I_true, mask_train, mask_test, missing, runtime, tau,
+        M=qktf_m, Rtensor=qktf_rtensor
+    ))
+    
+    reset_seed(seed)
+    cp.cuda.Stream.null.synchronize()
+    start = time.perf_counter()
+    qktflocal_x, qktflocal_rtensor = QKTFlocal(I_train.copy(), mask_train.copy(), **qktflocal_params)
+    cp.cuda.Stream.null.synchronize()
+    runtime = time.perf_counter() - start
+    
+    all_rows.append(evaluate_method(
+        "QKTFlocal", qktflocal_x, I_true, mask_train, mask_test, missing, runtime, tau, 
+        M=None, Rtensor=qktflocal_rtensor
+    ))
+    
+    reset_seed(seed)
+    cp.cuda.Stream.null.synchronize()
+    start = time.perf_counter()
+    qktfglobal_x, qktfglobal_m = QKTFglobal(I_train.copy(), mask_train.copy(), **qktfglobal_params)
+    cp.cuda.Stream.null.synchronize()
+    runtime = time.perf_counter() - start
+    
+    all_rows.append(evaluate_method(
+        "QKTFglobal", qktfglobal_x, I_true, mask_train, mask_test, missing, runtime, tau,
+        M=qktfglobal_m, Rtensor=None
+    ))
+    
+    reset_seed(seed)
+    cp.cuda.Stream.null.synchronize()
+    start = time.perf_counter()
+    glskf_x, glskf_rtensor, glskf_m = GLSKF(I_train.copy(), mask_train.copy(), **glskf_params)
+    cp.cuda.Stream.null.synchronize()
+    runtime = time.perf_counter() - start
+    
+    all_rows.append(evaluate_method(
+        "GLSKF", glskf_x, I_true, mask_train, mask_test, missing, runtime, tau,
+        M=glskf_m, Rtensor=glskf_rtensor
+    ))
+    
+    results_df = pd.DataFrame(all_rows)
+    results_df.to_csv("results/final_beijing_pm25_results.csv", index=False)
+    print("\nFinal results:")
+    print(results_df.to_string(index=False))
 
 
 
