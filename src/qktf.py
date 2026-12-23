@@ -56,6 +56,7 @@ def cov_matern(d, loghyper, x):
             return 1 + t*(1 + t/3)
         if d == 7:
             return 1 + t*(1 + t*(6 + t)/15)
+        raise ValueError(f"d must be 1, 3, 5, or 7, got {d}")
         
     def m(t):
         return f(t)*cp.exp(-t)
@@ -292,10 +293,10 @@ def global_admm(q_u, kr_u, mask_matrix_t, yr_tilde, priorvalue, z, theta,
         z = prox_map(phi, alpha, tau) 
 
         # ----- theta-update -----
+        res_pri = temp + z - yr_tilde 
         theta = theta - sigma*(temp + z - yr_tilde)
 
         # ----- Convergence checks -----
-        res_pri = temp + z - yr_tilde 
         res_temp = kr_u_t @ (mask_matrix_t*(z - z_prev))
         res_dual = sigma*res_temp 
 
@@ -464,10 +465,19 @@ def qktf(I, Omega,
     N = I.shape 
     N = numpy.array(N)     
     D = I.ndim
-    
-    assert I.shape == Omega.shape 
-    assert R > 0 
-    assert 0 < tau < 1
+
+    if I.shape != Omega.shape:
+        raise ValueError("I and Omega must have the same shape")
+    if R > 1:
+        raise ValueError("R must be at least 1")
+    if not 0 < tau < 1:
+        raise ValueError("tau must be between 0 and 1")
+    for name, values in (("lengthscaleU", lengthscaleU),
+                         ("lengthscaleR", lengthscaleR),
+                         ("varianceU", varianceU),
+                         ("varianceR", varianceR)):
+        if len(values) != D-1:
+            raise ValueError(f"{name} needs {D-1} values")
 
     # ----- Pre-processing -----
     Omega = Omega.astype(bool) 
@@ -480,7 +490,6 @@ def qktf(I, Omega,
     mask_flat = [mask_matrix[d].ravel(order='F') for d in range(D)] 
     pos_obs = [cp.where(mask_flat[d] == 1) for d in range(D)] 
 
-    idx = cp.sum(mask_matrix[D-1], axis = 0) > 0 
     train_matrix = I[Omega] 
     centre = cp.mean(train_matrix)
     Isubmean = I - centre
@@ -518,7 +527,6 @@ def qktf(I, Omega,
 
     # ----- Initialisations -----
     X = T.copy() 
-    X[pos_miss] = T.sum()/num_obs 
 
     rng = numpy.random.default_rng(seed)
 
@@ -531,18 +539,12 @@ def qktf(I, Omega,
         theta.append(cp.zeros(unfold_shape))
 
     U = [cp.asarray(rng.standard_normal((N[d], R))) for d in range(D)] 
-    M = reconstruct_tensor(U, N) 
-    Uvector = [U[d].ravel(order='F') for d in range(D)] 
     UTvector = [U[d].T.ravel(order='F') for d in range(D)] 
 
     Rtensor = cp.zeros(N) 
     w_warm = cp.zeros(num_obs)
     x = cp.zeros(num_obs) 
     xi = cp.zeros(num_obs) 
-    Rvector = Rtensor.ravel(order='F') 
-    Rvector_temp = Rtensor.ravel(order='F') 
-
-    X[pos_miss] = M[pos_miss] + Rtensor[pos_miss] 
 
     d_all = cp.arange(D) 
     train_norm = cp.linalg.norm(T) 
@@ -566,8 +568,7 @@ def qktf(I, Omega,
         l_sweeps, l_converged = None, None
 
         for d in range(D): 
-            dsub = cp.delete(d_all, d) 
-            dsub = cp.array(dsub) 
+            dsub = [m for m in range(D) if m != d]
             Gtensor_unfold = unfold(Gtensor_mask, d).T 
             KrU = build_khatri_rao(U, dsub) 
 
