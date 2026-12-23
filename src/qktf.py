@@ -403,7 +403,6 @@ def local_admm(lambda_, gamma, w_prior, xi, x, Kr, pos_obs, total_data, YR_tilde
     lcg_nonconverged = 0
     for j in range(inner_maxiter):
         x_prev = x.copy() 
-        w_prev = x0.copy() 
 
         # ----- CG solve -----
         b = lambda_ * (Y_obs - x) + xi
@@ -413,28 +412,25 @@ def local_admm(lambda_, gamma, w_prior, xi, x, Kr, pos_obs, total_data, YR_tilde
         x0 = w
         w_full[:] = 0.0
         w_full[pos_obs] = w
-        r = kronecker_mvm(Kr, w_full, N) 
+        r = kronecker_mvm(Kr, w_full, N)
+        r_obs = r[pos_obs] 
 
         # ----- Dual update -----
         alpha = n_obs * lambda_ 
-        x = prox_map(Y_obs - r[pos_obs] + (xi/lambda_), alpha, tau) 
+        x = prox_map(Y_obs - r_obs + (xi/lambda_), alpha, tau) 
     
         # ----- Lagrangian update -----
-        xi = xi - lambda_ * (r[pos_obs] + x - Y_obs)
+        xi = xi - lambda_ * (r_obs + x - Y_obs)
 
         # ----- Convergence checks -----
-        res_pri = r[pos_obs] + x - Y_obs
+        res_pri = r_obs + x - Y_obs
         res_dual = lambda_*(x - x_prev)
-        eps_pri = cp.sqrt(n_obs)*abs_tol 
-        + rel_tol*cp.maximum(cp.maximum(cp.linalg.norm(r[pos_obs]), 
+        eps_pri = (cp.sqrt(n_obs)*abs_tol 
+                  + rel_tol*cp.maximum(cp.maximum(cp.linalg.norm(r_obs), 
                                         cp.linalg.norm(x)), 
-                                        cp.linalg.norm(Y_obs))
-        eps_dual = cp.sqrt(total_data)*abs_tol 
-        + rel_tol*cp.linalg.norm(xi)
-
-        pri_ratio = float(cp.linalg.norm(res_pri)/eps_pri)
-        dual_ratio = float(cp.linalg.norm(res_dual)/eps_dual)
-
+                                        cp.linalg.norm(Y_obs)))
+        eps_dual = (cp.sqrt(total_data)*abs_tol 
+                   + rel_tol*cp.linalg.norm(xi))
         
         if (cp.linalg.norm(res_pri) <= eps_pri and 
             cp.linalg.norm(res_dual) <= eps_dual):
@@ -493,7 +489,7 @@ def qktf(I, Omega,
     centre = cp.mean(train_matrix)
     Isubmean = I - centre
 
-    T = Isubmean * Omega 
+    T = cp.where(Omega, Isubmean, 0.0) 
 
     hyper_Ku, hyper_Kr = [None]*D, [None]*D 
     Ku, Kr = [None]*D, [None]*D 
