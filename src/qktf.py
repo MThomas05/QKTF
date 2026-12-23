@@ -185,30 +185,24 @@ def prox_map(xi, alpha, tau):
 
     return xi - cp.maximum(low, cp.minimum(xi, high)) 
 
-def global_operator(vec, mask_t, kr_u, kr_u_t, 
-                    q_u, psi, sigma, rank, mode_size):
+def global_operator(vec, gram, q_u, psi, sigma, rank, mode_size):
     """Apply the global linear operator used by CG solver.
 
     Args:
-        vec (cupy.ndarray): Vector to be multiplied by the global operator.
-        mask_T (cupy.ndarray): Boolean mask of observed tensor entries.
-        kr_u (cupy.ndarray): Khatri-Rao product of the latent factor matrices.
-        kr_u_t (cupy.ndarray): Transpose of the Khatri-Rao product.
-        q_u (cupy.ndarray): Covariance regulated matrix for the current mode.
-        psi (float):  Global regularisation parameter.
+        vec (cupy.ndarray): Vector to be multiplied.
+        gram (cupy.ndarray): One (rank, rank) matrix per mode index.
+        q_u (cupy.ndarray): Inverse covariance for the current mode.
+        psi (float): Global regularisation parameter.
         sigma (float): ADMM penalty parameter.
-        rank (int): CP rank. 
-        mode_size (int): Size of the current tensor mode.
-        verbose (bool): Whether to print operator diagnostics
+        rank (int): CP rank.
+        mode_size (int): Size of the current mode.
 
     Returns:
-        cupy.ndarray: Result of applying the global linear operator to 'vec'.
+        cupy.ndarray: The operator applied to vec
     """
     x = vec.reshape(rank, mode_size, order='F') 
-    temp = kr_u @ x
-    temp *= mask_t
-    a_p1 = sigma*(kr_u_t @ temp) 
-    a_p2 = (psi / (rank * mode_size))*(x @ q_u) 
+    a_p1 = sigma*(gram @ x.T[:, :, None])[:, :, 0].T 
+    a_p2 = (psi / (rank*mode_size))*(x @ q_u) 
 
     return (a_p1 + a_p2).ravel(order='F')
 
@@ -248,9 +242,11 @@ def global_admm(q_u, kr_u, mask_matrix_t, yr_tilde, priorvalue, z, theta,
     x0 = priorvalue.copy() 
     kr_u_t = kr_u.T 
     dtype = yr_tilde.dtype
+    pairs = (kr_u[:, :, None]*kr_u[:, None, :]).reshape(-1, rank*rank)
+    gram = (mask_matrix_t.astype(dtype) @ pairs).reshape(mode_size, rank, rank)
 
     def matvec(vec): 
-        return global_operator(vec, mask_matrix_t, kr_u, kr_u_t, 
+        return global_operator(vec, mask_matrix_t, kr_u, kr_u_t,
                                q_u, psi, sigma, rank, mode_size) 
 
     operator = linalg.LinearOperator((rank*mode_size, rank*mode_size),
