@@ -3,6 +3,35 @@ import numpy
 from tqdm import tqdm
 from cupyx.scipy.linalg import khatri_rao
 from cupyx.scipy.sparse import linalg, eye, csr_matrix
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class QKTFConfig:
+    """Settings for QKTF run."""
+
+    lengthscale_u: tuple
+    lengthscale_r: tuple
+    variance_u: tuple
+    variance_r: tuple
+    tapering_range: float
+    matern_u: int
+    matern_r: int
+    rank: int
+    psi: float
+    sigma: float
+    gamma: float
+    lambda_: float
+    tau: float
+    max_iter: float
+    k0: int
+    epsilon: float
+    inner_maxiter: float
+    cg_maxiter: float
+    seed: int
+
+    def __post_init__(self):
+        if not 0 < self.tau < 1:
+            raise ValueError("tau must be between 0 and 1")
 
 def cov_matern(d, loghyper, x):
     """Compute a Matern covariance matrix.
@@ -592,7 +621,7 @@ def qktf(I, Omega,
         iter += 1 
         tol = cp.linalg.norm((X - last_ten))/train_norm 
         last_ten = X.copy() 
-
+        
         pbar.update(1)
         pbar.set_postfix({
             'tol': f'{tol:.2e}',
