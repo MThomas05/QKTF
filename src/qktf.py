@@ -1,9 +1,9 @@
 import cupy as cp
-import numpy
+import numpy as np
 from tqdm import tqdm
 from cupyx.scipy.linalg import khatri_rao
 from cupyx.scipy.sparse import linalg, eye, csr_matrix
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class QKTFConfig:
@@ -22,18 +22,54 @@ class QKTFConfig:
     gamma: float
     lambda_: float
     tau: float
-    max_iter: float
+    max_iter: int
     k0: int
     epsilon: float
-    inner_maxiter: float
-    cg_maxiter: float
+    inner_maxiter: int
+    cg_maxiter: int
     seed: int
+    rel_tol: float = 1e-4
+    abs_tol: float = 1e-4
 
     def __post_init__(self):
         if not 0 < self.tau < 1:
             raise ValueError("tau must be between 0 and 1")
+        if self.rank < 1:
+            raise ValueError("rank must be at least 1")
+        for name in ("psi", "sigma", "gamma", "lambda_"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        for name in ("max_iter", "inner_maxiter", "cg_maxiter"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1")
 
-def cov_matern(d, loghyper, x):
+@dataclass
+class ADMMStats:
+    """Convergence record for ADMM update."""
+
+    name: str
+    cap: int
+    sweeps: list = field(default_factory=list)
+    hit_cap: int = 0
+    cg_failures: int = 0
+
+    def record(self, sweeps: int, converged: bool,
+               cg_failures: int) -> None:
+        self.sweeps_append(sweeps)
+        if not converged:
+            self.hit_cap += 1
+        self.cg_failures += cg_failures
+
+    def summary(self) -> str:
+        if not self.sweeps:
+            return f"{self.name}: not run"
+        n = len(self.sweeps)
+        return (f"{self.name}: {n} calls, "
+                f"mean sweeps {np.mean(self.sweeps):.1f}, "
+                f"hit cap {self.hit_caps} / {n}, "
+                f"CG failures {self.cg_failures}")
+
+def cov_matern(d: int, loghyper: list, x: cp.ndarray) -> cp.ndarray:
     """Compute a Matern covariance matrix.
 
     Args:
@@ -70,7 +106,7 @@ def cov_matern(d, loghyper, x):
 
     return sf2 * m(cp.sqrt(d*dist_sq))
                                                                                
-def bohman(loghyper, x):
+def bohman(loghyper: cp.ndarray, x: cp.ndarray) -> cp.ndarray:
     """Compute a Bohman covariance taper matrix.
 
     Args:
@@ -94,7 +130,7 @@ def bohman(loghyper, x):
 
     return k
 
-def unfold(tensor, mode):
+def unfold(tensor: cp.ndarray, mode: int) -> cp.ndarray:
     """Perform mode-d unfolding of a tensor.
 
     Inputs:
@@ -206,6 +242,100 @@ def global_operator(vec, gram, q_u, psi, sigma, rank, mode_size):
     a_p2 = (psi / (rank*mode_size))*(x @ q_u) 
 
     return (a_p1 + a_p2).ravel(order='F')
+
+class GlobalBlock:
+    """ADMM update for one factor matrix.
+    
+    Args:
+        mask_t: Transposed mask unfolding, shape (N/I_d, I_d).
+        q_u: Inverse covariance, shape (I_d, I_d).
+        u0: Starting factor matrix, shape (I_d, rank).
+        num_obs: Number of observed entries.
+        config: Settings for the run."""
+
+    def __init__(self, mask_t: cp.ndarray, q_u: cp.ndarray, 
+                 u0: cp.ndarray, num_obs: int, 
+                 config: QKTFConfig) -> None:
+        self.mask_t = mask_t
+        self.q_u = q_u
+        self.num_obs = num_obs
+        self.config = config
+        self.mode_size = mask_t.shape[1]
+        self.u = u0.T.ravel(order='F')
+        self.z = cp.zeros(mask_t.shape)
+        self.theta = cp.zeros(mask_t.shape)
+
+    @property
+    def factor(self):
+        """Factor matrix U_d, shape (mode_size, rank)."""
+        return self.u.reshape(self.config.rank, self.mode_size, order='F').T
+
+    def update(self, kr_u: cp.ndarray, 
+               target: cp.ndarray) -> tuple[int, bool, int]:
+        """Runs ADMM. Returns (sweeps, converged, cg_failures).
+        
+        Args:
+            kr_u: Khatri-Rao product of the other factor matrices,
+                  shape (N/I_d, rank).
+            target: Transposed mode-d unfolding of the masked data with
+                    the local component removed, shape (N/I_d, I_d).
+            
+        Returns:
+            sweeps: Number of ADMM sweeps performed.
+            converged: Whether both residuals met their tolerances.
+            cg_failures: Number of CG solves that did not converge.
+        """
+        cfg = self.config
+        rank, sigma = cfg.rank, cfg.sigma
+        kr_u_t = kr_u.T
+
+        pairs = (kr_u[:, :, None]*kr_u[:, None, :]).reshape(-1, rank*rank)
+        gram = (self.mask_t.T.astype(target.dtype) @ pairs).reshape(self.mode_size, rank, rank)
+
+        def matvec(vec):
+            return global_operator(vec, gram, self.q_u, 
+                                   self.psi, sigma, rank, 
+                                   self.mode_size)
+
+        size = rank*self.mode_size
+        operator = linalg.LinearOperator((size, size), matvec=matvec,
+                                         dtype=target.dtype)
+
+        cg_failures = 0
+
+        for sweep in range(1, cfg.inner_maxiter + 1):
+            z_prev = self.z
+
+            # u-update
+            bmat = self.mask_t*(sigma*(target - self.z) + self.theta)
+            b = (kr_u_t @ bmat).ravel(order='F')
+            self.u, info = linalg.cg(operator, b, x0=self.u,
+                                     atol=cfg.abs_tol, maxiter=self.cg_maxiter)
+            if info != 0:
+                cg_failures += 1
+            fitted = self.mask_t*(kr_u @ self.factor.T)
+
+            # z-update
+            self.z = prox_map(target - fitted + self.theta/sigma,
+                              self.num_obs*sigma, cfg.tau)
+
+            # theta-update
+            res_pri = fitted + self.z - target
+            self.theta = self.theta - sigma*res_pri
+
+            # convergence
+            res_dual = sigma*(kr_u_t @ (self.mask_t*(self.z - z_prev)))
+            eps_pri = (np.sqrt(self.num_obs)*cfg.abs_tol
+                       + cfg.rel_tol*max(cp.linalg.norm(fitted),
+                                          cp.linalg.norm(self.z),
+                                          cp.linalg.norm(target)))
+            eps_dual = (np.sqrt(size)*cfg.abs_tol
+                        + cfg.rel_tol*cp.linalg.norm(kr_u_t @ self.theta))
+            if (cp.linalg.norm(res_pri) <= eps_pri
+                and cp.linalg.norm(res_dual) <= eps_dual):
+                return sweep, True, cg_failures
+
+        return cfg.inner_maxiter, False, cg_failures
 
 def global_admm(q_u, kr_u, mask_matrix_t, yr_tilde, priorvalue, z, theta,
                 psi, sigma, inner_maxiter, tau, rank, sum_obs, cg_maxiter, 
@@ -376,7 +506,7 @@ def local_admm(lambda_, gamma, w_prior, xi, x, Kr, pos_obs, total_data, YR_tilde
         v_vec (ndarray): updated Lagrangian multiplier after local ADMM algorithm of QKTF algorithm.
         info: CG convergence info.
     """
-    N = numpy.array(YR_tilde.shape) 
+    N = np.array(YR_tilde.shape) 
     n_obs = pos_obs[0].shape[0] 
     Y_obs = (YR_tilde.ravel(order = 'F'))[pos_obs[0]]
     x0 = w_prior.copy() 
@@ -462,7 +592,7 @@ def qktf(I, Omega,
         M_component (ndarray): reconstructed global component of the tensor.
     """
     N = I.shape 
-    N = numpy.array(N)     
+    N = np.array(N)     
     D = I.ndim
 
     if I.shape != Omega.shape:
@@ -482,7 +612,7 @@ def qktf(I, Omega,
     Omega = Omega.astype(bool) 
     pos_miss = cp.where(Omega == 0)
     num_obs = int(cp.sum(Omega).item()) 
-    total_data = int(numpy.prod(N)) 
+    total_data = int(np.prod(N)) 
 
     mask_matrix = [unfold(Omega, d) for d in range(D)] 
     mask_matrixT = [mask_matrix[d].T for d in range(D)] 
@@ -527,7 +657,7 @@ def qktf(I, Omega,
     # ----- Initialisations -----
     X = T.copy() 
 
-    rng = numpy.random.default_rng(seed)
+    rng = np.random.default_rng(seed)
 
     z, theta = [], []
 
@@ -634,14 +764,14 @@ def qktf(I, Omega,
 
     # ========== ADMM convergence summary ==========
     if len(global_sweep_history) > 0:
-        g_arr = numpy.array(global_sweep_history)
+        g_arr = np.array(global_sweep_history)
         print(f"global_admm: {len(g_arr)} calls, sweeps used avg={g_arr.mean():.1f} "
               f"max={g_arr.max()} (cap={inner_maxiter}); hit cap in {global_hit_cap}/{len(g_arr)} "
               f"calls ({100 * global_hit_cap / len(g_arr):.1f}%) "
               f"{global_cg_nonconverged} inner CG solve(s) did not reach atol within cg_maxiter={cg_maxiter}")
         
     if len(local_sweep_history) > 0:
-        l_arr = numpy.array(local_sweep_history)
+        l_arr = np.array(local_sweep_history)
         print(f"local_admm: {len(l_arr)} calls, sweeps used avg={l_arr.mean():.1f} "
               f"max={l_arr.max()} (cap={inner_maxiter}); hit cap in {local_hit_cap}/{len(l_arr)} "
               f"calls ({100 * local_hit_cap / len(l_arr):.1f}%) "
