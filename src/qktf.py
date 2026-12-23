@@ -1,13 +1,44 @@
+""""Quantile Kernelised Tensor Factorisation (QKTF).
+
+Tensor completion using a low-rank global component and a locally
+correlated reisudal, fitted under the quantile (pinball) loss by ADMM.
+"""
+from dataclasses import dataclass, field
+
 import cupy as cp
 import numpy as np
-from tqdm import tqdm
 from cupyx.scipy.linalg import khatri_rao
 from cupyx.scipy.sparse import linalg, eye, csr_matrix
-from dataclasses import dataclass, field
+from tqdm import tqdm
 
 @dataclass(frozen=True)
 class QKTFConfig:
-    """Settings for QKTF run."""
+    """Settings for QKTF run.
+    
+    Attributes:
+        lengthscale_u: Lengthscales of the global kernels.
+        lengthscale_r: Lengthscales of the local kernels.
+        variance_u: Variances of the global kernels.
+        variance_r: Variances of the local kernels.
+        tapering_range: Distance beyond which local covariance is zero.
+        matern_u: Matern degree of the global kernels.
+        matern_r: Matern degree of the local kernels.
+        rank: CP rank of the global component.
+        psi: Global regularisation parameter.
+        sigma: ADMM penalty parameter of the global update.
+        gamma: Local regularisation parameter.
+        lambda_: ADMM penalty parameter of the local update.
+        tau: Quantile level, between 0 and 1.
+        max_iter: Maximum number of outer iterations.
+        k0: Outer iterations before the local component is introduced.
+        epsilon: Tolerance on the relative change between iterations.
+        inner_maxiter: Maximum number of ADMM sweeps per update.
+        cg_maxiter: Maximum number of CG steps per solve.
+        seed: Seed for reproducibility.
+        rel_tol: Relative ADMM tolerance.
+        abs_tol: Absolute ADMM tolerance.
+        cg_tol: Absolute CG tolerance.
+    """
 
     lengthscale_u: tuple
     lengthscale_r: tuple
@@ -30,6 +61,7 @@ class QKTFConfig:
     seed: int
     rel_tol: float = 1e-4
     abs_tol: float = 1e-4
+    cg_tol: float = 1e-4
 
     def __post_init__(self):
         if not 0 < self.tau < 1:
@@ -42,16 +74,21 @@ class QKTFConfig:
         for name in ("max_iter", "inner_maxiter", "cg_maxiter"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be at least 1")
+        for name in ("matern_u", "matern_r"):
+            if getattr(self, name) not in (1, 3, 5, 7):
+                raise ValueError(f"{name} must be either 1, 3, 5, or 7")
+        if not 0 <= self.k0 < self.max_iter:
+            raise ValueError("k0 must be between 0 and max_iter - 1")
 
 @dataclass
 class ADMMStats:
     """Convergence record for ADMM update.
     
     Attributes:
-        name: Label used in the summary, e.g. "global ADMM",
-        cap: Maximum number of sweeps allowed per call,
-        sweeps: Number of sweeps used in each call,
-        hit_cap: Number of calls that did not converge within the cap,
+        name: Label used in the summary, e.g. "global ADMM".
+        cap: Maximum number of sweeps allowed per call.
+        sweeps: Number of sweeps used in each call.
+        hit_cap: Number of calls that did not converge within the cap.
         cg_failures: Total numer of CG solves that did not converge.
     """
 
@@ -71,7 +108,7 @@ class ADMMStats:
             cg_failures: Number of CG solves in the call that
                          did not converge.
         """
-        self.sweeps_append(sweeps)
+        self.sweeps.append(sweeps)
         if not converged:
             self.hit_cap += 1
         self.cg_failures += cg_failures
@@ -87,66 +124,63 @@ class ADMMStats:
             return f"{self.name}: not run"
         n = len(self.sweeps)
         return (f"{self.name}: {n} calls, "
-                f"mean sweeps {np.mean(self.sweeps):.1f}, "
-                f"hit cap {self.hit_caps} / {n}, "
+                f"mean sweeps {np.mean(self.sweeps):.1f} (cap {self.cap}), "
+                f"hit cap {self.hit_cap} / {n}, "
                 f"CG failures {self.cg_failures}")
 
-def cov_matern(d: int, loghyper: list,
-               x: cp.ndarray) -> cp.ndarray:
-    """Compute a Matern covariance matrix.
+def pairwise_distance(x: cp.ndarray) -> cp.ndarray:
+    """Return the matrix of pairwise distances.
 
     Args:
-        d (int): Matern smoothness parameter.
-        loghyper (cupy.ndarray): Log length-scales and log variances
-        x (cupy.ndarray): Co-ordinates or precomputed pairwise distance matrix.
-
+        x: Coorrdinates, shape (n, ), or a precomputed distance matrix,
+           shape (n, n), which is returned unchanged.
+    
     Returns:
-        cupy.ndarray: Matern covariance matrix.
+        Distance matrix, shape (n, n).
     """
-    ell = cp.exp(loghyper[0])
-    sf2 = cp.exp(2*loghyper[1])
-
-    def f(t):
-        if d == 1:
-            return 1
-        if d == 3:
-            return 1 + t
-        if d == 5:
-            return 1 + t*(1 + t/3)
-        if d == 7:
-            return 1 + t*(1 + t*(6 + t)/15)
-        raise ValueError(f"d must be 1, 3, 5, or 7, got {d}")
-        
-    def m(t):
-        return f(t)*cp.exp(-t)
-
     if x.ndim == 2:
-        dis = x
+        return x
+    return cp.abs(x[:, None] - x[None, :])
+
+def cov_matern(dist: int, lengthscale: float,
+               variance: float, degree: int) -> cp.ndarray:
+    """Compute a Matern covariance matrix.
+    
+    Args:
+        dist: Distance matrix, shape (n, n).
+        lengthscale: Kernel lengthscale.
+        variance: Kernel variance.
+        degree: Matern degree.
+    
+    Returns:
+        Covariance matrix, shape (n, n).
+        """
+    t = np.sqrt(degree)*dist/lengthscale
+
+    if degree == 1:
+        poly = 1
+    elif degree == 3:
+        poly = 1 + t
+    elif degree == 5:
+        poly = 1 + t*(1 + t/3)
+    elif degree == 7:
+        poly = 1 + t*(1 + t*(6 + t)/15)
     else:
-        dis = cp.abs(x[:, None] - x[None, :])
+        raise ValueError(f"degree must be 1, 3, 5, or 7, got {degree}")
 
-    dist_sq = (dis / ell)**2
-
-    return sf2 * m(cp.sqrt(d*dist_sq))
+    return variance*poly*cp.expt(-t)
                                                                                
-def bohman(loghyper: cp.ndarray, x: cp.ndarray) -> cp.ndarray:
-    """Compute a Bohman covariance taper matrix.
+def bohman(dist: cp.ndarray, tapering_range: float) -> cp.ndarray:
+    """Compute a Bohman taper matrix.
 
     Args:
-        loghyper: Log tapering range.
-        x: Co-ordinates or precomputed pairwise distance matrix.
+        dist: Distance matrix, shape (n, n).
+        tapering_range: Distance at which the taper reaches zero.
 
     Returns:
         Bohman taper matrix.
     """
-    range_ = cp.exp(loghyper[0])
-
-    if x.ndim == 2:
-        dis = x
-    else:
-        dis = cp.abs(x[:, None] - x[None, :])
-
-    r = cp.minimum(dis/range_, 1)
+    r = cp.minimum(dist/tapering_range, 1)
     k = (1 - r)*cp.cos(cp.pi*r) + cp.sin(cp.pi*r)/cp.pi
     k[k < 1e-16] = 0
     k[cp.isnan(k)] = 0
@@ -156,18 +190,18 @@ def bohman(loghyper: cp.ndarray, x: cp.ndarray) -> cp.ndarray:
 def unfold(tensor: cp.ndarray, mode: int) -> cp.ndarray:
     """Perform mode-d unfolding of a tensor.
 
-    Inputs:
+    Args:
         tensor: Tensor to be unfolded.
         mode: Mode along which to unfold the tensor.
 
     Returns:
-        Unfolded tensor.
+        Unfolded tensor, shape (I_d, N/I_d).
     """
     return cp.reshape(cp.moveaxis(tensor, mode, 0),
                       (tensor.shape[mode], -1), 
                       order='F')
 
-def fold(mat: cp.ndarray, dims: cp.ndarray,
+def fold(mat: cp.ndarray, dims: np.ndarray,
          mode: int) -> cp.ndarray:
     """Perform mode-d folding of a matrix.
 
@@ -184,79 +218,61 @@ def fold(mat: cp.ndarray, dims: cp.ndarray,
                        0, 
                        mode)
 
-def build_khatri_rao(U: list, modes: cp.ndarray) -> cp.ndarray:
-    """Build the Khatri-Rao product of selected latent matrices.
+def build_khatri_rao(factors: list[cp.ndarray],
+                     modes: list[int]) -> cp.ndarray:
+    """Build the Khatri-Rao product of selected factor matrices.
 
     Args:
-        U: List of latent factor matrices.
-        modes: Indices of the modes to include in the product.
+        factors: Factor matrices, one per mode, shape (I_d, rank).
+        modes: Modes to include, in increasing order. The product
+               is taken from the highest mode to lowest.
 
     Returns:
-        Khatri-Rao product of the selected latent matrices.
+        Khatri-Rao product, with one column per rank component.
     """
-    modes = [int(mode) for mode in modes]
+    result = factors[modes[-1]]
+    for mode in reversed(modes[:-1]):
+        result = khatri_rao(result, factors[mode])
+    return result
 
-    if len(modes) == 1:
-        return U[modes[0]]
-    else:
-        result = U[modes[-1]]
-
-        for i in range(len(modes) - 2, -1, -1):
-            result = khatri_rao(result, U[modes[i]])
-
-        return result
-
-def reconstruct_tensor(U: list, shape: tuple) -> cp.ndarray:
-    """Reconstruct the global tensor component from its CP factor matrices.
-
+def reconstruct_tensor(factors: list[cp.ndarray],
+                       shape: np.ndarray) -> cp.ndarray:
+    """Reconstruct the global component from its factor matrices.
+    
     Args:
-        U: List of latent factor matrices.
-        shape: Shape of the tensor.
-
+        factors: Factor matrices, one per mode, shape (I_d, rank).
+        shape: Size of each mode.
+        
     Returns:
-        Reconstruct global component.
+        Global component, with the given shape.
     """
-    n_modes = len(shape) 
-    dims_except_0 = list(range(1, n_modes)) 
+    kr_u = build_khatri_rao(factors, list(range(1, len(shape))))
+    return (factors[0] @ kr_u.T).reshape(shape, order='F')
 
-    if len(dims_except_0) > 0: 
-        kr_u = build_khatri_rao(U, dims_except_0) 
-        m_unfold = U[0] @ kr_u.T 
-    else:
-        m_unfold = U[0] 
-
-    m = m_unfold.reshape(shape, order = 'F') 
-
-    return m
-
-
-def prox_map(xi: cp.ndarray, alpha: float,
+def prox_map(v: cp.ndarray, alpha: float,
              tau: float) -> cp.ndarray:
-    """Apply the proximal operator for the ADMM z-update.
-
+    """"Apply the proximal operator of the pinball loss.
+    
     Args:
-        xi: Input vector.
+        v: Input array.
         alpha: Proximal parameter.
-        tau: Quantile parameter.
-
+        tau: Quantile level.
+        
     Returns:
-        Vector after applying the proximal operator.
+        Array of minimisers, with the same shape as v.
     """
-    low = (tau - 1)/alpha 
-    high = tau/alpha 
-
-    return xi - cp.maximum(low, cp.minimum(xi, high)) 
+    return v - cp.clip(v, (tau - 1)/alpha, tau/alpha)
 
 def global_operator(vec: cp.ndarray, gram: cp.ndarray, 
                     q_u: cp.ndarray, psi: float,
                     sigma: float, rank: int,
                     mode_size: int) -> cp.ndarray:
-    """Apply the global linear operator used by CG solver.
+    """Multiply a vector by the matrix of the global u-update.
 
     Args:
-        vec: Vector to be multiplied.
-        gram: One (rank, rank) matrix per mode index.
-        q_u: Inverse covariance for the current mode.
+        vec: Vector to be multiplied, shape (rank*I_d, ).
+        gram: One (rank, rank) matrix per mode index, shape (rank*I_d, rank*I_d).
+        q_u: Inverse covariance for the current mode, shape (I_d, I_d).
         psi: Global regularisation parameter.
         sigma: ADMM penalty parameter.
         rank: CP rank.
@@ -272,18 +288,22 @@ def global_operator(vec: cp.ndarray, gram: cp.ndarray,
     return (a_p1 + a_p2).ravel(order='F')
 
 class GlobalBlock:
-    """ADMM update for one factor matrix.
-    
-    Args:
-        mask_t: Transposed mask unfolding, shape (N/I_d, I_d).
-        q_u: Inverse covariance, shape (I_d, I_d).
-        u0: Starting factor matrix, shape (I_d, rank).
-        num_obs: Number of observed entries.
-        config: Settings for the run."""
+    """ADMM update for one factor matrix, updating u, z,
+       and theta, in place.
+    """
 
     def __init__(self, mask_t: cp.ndarray, q_u: cp.ndarray, 
                  u0: cp.ndarray, num_obs: int, 
                  config: QKTFConfig) -> None:
+        """"Initialises teh variables for global ADMM update.
+        
+        Args:
+            mask_t: Transposed mask unfolding, shape (N/I_d, I_d).
+            q_u: Inverse covariance, shape (I_d, I_d).
+            u0: Starting factor matrix, shape (I_d, rank).
+            num_obs: Number of observed entries.
+            config: Settings for the run.
+        """
         self.mask_t = mask_t
         self.q_u = q_u
         self.num_obs = num_obs
@@ -316,13 +336,14 @@ class GlobalBlock:
         cfg = self.config
         rank, sigma = cfg.rank, cfg.sigma
         kr_u_t = kr_u.T
+        target_norm = cp.linalg.norm(target)
 
         pairs = (kr_u[:, :, None]*kr_u[:, None, :]).reshape(-1, rank*rank)
         gram = (self.mask_t.T.astype(target.dtype) @ pairs).reshape(self.mode_size, rank, rank)
 
         def matvec(vec):
             return global_operator(vec, gram, self.q_u, 
-                                   self.psi, sigma, rank, 
+                                   cfg.psi, sigma, rank, 
                                    self.mode_size)
 
         size = rank*self.mode_size
@@ -338,7 +359,7 @@ class GlobalBlock:
             bmat = self.mask_t*(sigma*(target - self.z) + self.theta)
             b = (kr_u_t @ bmat).ravel(order='F')
             self.u, info = linalg.cg(operator, b, x0=self.u,
-                                     atol=cfg.abs_tol, maxiter=self.cg_maxiter)
+                                     atol=cfg.cg_tol, maxiter=cfg.cg_maxiter)
             if info != 0:
                 cg_failures += 1
             fitted = self.mask_t*(kr_u @ self.factor.T)
@@ -356,7 +377,7 @@ class GlobalBlock:
             eps_pri = (np.sqrt(self.num_obs)*cfg.abs_tol
                        + cfg.rel_tol*max(cp.linalg.norm(fitted),
                                           cp.linalg.norm(self.z),
-                                          cp.linalg.norm(target)))
+                                          target_norm))
             eps_dual = (np.sqrt(size)*cfg.abs_tol
                         + cfg.rel_tol*cp.linalg.norm(kr_u_t @ self.theta))
             if (cp.linalg.norm(res_pri) <= eps_pri
