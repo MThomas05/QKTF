@@ -45,7 +45,15 @@ class QKTFConfig:
 
 @dataclass
 class ADMMStats:
-    """Convergence record for ADMM update."""
+    """Convergence record for ADMM update.
+    
+    Attributes:
+        name: Label used in the summary, e.g. "global ADMM",
+        cap: Maximum number of sweeps allowed per call,
+        sweeps: Number of sweeps used in each call,
+        hit_cap: Number of calls that did not converge within the cap,
+        cg_failures: Total numer of CG solves that did not converge.
+    """
 
     name: str
     cap: int
@@ -55,12 +63,26 @@ class ADMMStats:
 
     def record(self, sweeps: int, converged: bool,
                cg_failures: int) -> None:
+        """Add the outcome of one ADMM call.
+
+        Args:
+            sweeps: Number of sweeps the call used.
+            converged: Whether the call met its tolerance.
+            cg_failures: Number of CG solves in the call that
+                         did not converge.
+        """
         self.sweeps_append(sweeps)
         if not converged:
             self.hit_cap += 1
         self.cg_failures += cg_failures
 
     def summary(self) -> str:
+        """Summarise all recorded calls.
+        
+        Returns:
+            One line of text with the number of calls,
+            cap hits, and CG failures.
+        """
         if not self.sweeps:
             return f"{self.name}: not run"
         n = len(self.sweeps)
@@ -69,7 +91,8 @@ class ADMMStats:
                 f"hit cap {self.hit_caps} / {n}, "
                 f"CG failures {self.cg_failures}")
 
-def cov_matern(d: int, loghyper: list, x: cp.ndarray) -> cp.ndarray:
+def cov_matern(d: int, loghyper: list,
+               x: cp.ndarray) -> cp.ndarray:
     """Compute a Matern covariance matrix.
 
     Args:
@@ -110,11 +133,11 @@ def bohman(loghyper: cp.ndarray, x: cp.ndarray) -> cp.ndarray:
     """Compute a Bohman covariance taper matrix.
 
     Args:
-        loghyper (cupy.ndarray): Log tapering range.
-        x (cupy.ndarray): Co-ordinates or precomputed pairwise distance matrix.
+        loghyper: Log tapering range.
+        x: Co-ordinates or precomputed pairwise distance matrix.
 
     Returns:
-        cupy.ndarray: Bohman taper matrix.
+        Bohman taper matrix.
     """
     range_ = cp.exp(loghyper[0])
 
@@ -134,41 +157,42 @@ def unfold(tensor: cp.ndarray, mode: int) -> cp.ndarray:
     """Perform mode-d unfolding of a tensor.
 
     Inputs:
-        tensor (cupy.ndarray): Tensor to be unfolded.
-        mode (int): Mode along which to unfold the tensor.
+        tensor: Tensor to be unfolded.
+        mode: Mode along which to unfold the tensor.
 
     Returns:
-        cupy.ndarray: Unfolded tensor.
+        Unfolded tensor.
     """
     return cp.reshape(cp.moveaxis(tensor, mode, 0),
                       (tensor.shape[mode], -1), 
                       order='F')
 
-def fold(mat, dims, mode):
+def fold(mat: cp.ndarray, dims: cp.ndarray,
+         mode: int) -> cp.ndarray:
     """Perform mode-d folding of a matrix.
 
     Args:
-        mat (cupy.ndarray): Matrix to be folded.
-        dims (ndarray): Dimensions of the original tensor.
-        mode (int): Mode along which to fold the matrix.
+        mat: Matrix to be folded.
+        dims: Dimensions of the original tensor.
+        mode: Mode along which to fold the matrix.
 
     Returns:
-        cupy.ndarray: Folded tensor.
+        Folded tensor.
     """
     index = [mode] + [i for i in range(dims.shape[0]) if i != mode]
     return cp.moveaxis(cp.reshape(mat, list(dims[index]), order='F'),
                        0, 
                        mode)
 
-def build_khatri_rao(U, modes):
+def build_khatri_rao(U: list, modes: cp.ndarray) -> cp.ndarray:
     """Build the Khatri-Rao product of selected latent matrices.
 
     Args:
-        U (list): List of latent factor matrices.
-        modes (cupy.ndarray): Indices of the modes to include in the product.
+        U: List of latent factor matrices.
+        modes: Indices of the modes to include in the product.
 
     Returns:
-        cupy.ndarray: Khatri-Rao product of the selected latent matrices.
+        Khatri-Rao product of the selected latent matrices.
     """
     modes = [int(mode) for mode in modes]
 
@@ -182,15 +206,15 @@ def build_khatri_rao(U, modes):
 
         return result
 
-def reconstruct_tensor(U, shape):
+def reconstruct_tensor(U: list, shape: tuple) -> cp.ndarray:
     """Reconstruct the global tensor component from its CP factor matrices.
 
     Args:
-        U (list): List of latent factor matrices.
-        shape (tuple): Shape of the tensor.
+        U: List of latent factor matrices.
+        shape: Shape of the tensor.
 
     Returns:
-        cupy.ndarray: Reconstruct global component.
+        Reconstruct global component.
     """
     n_modes = len(shape) 
     dims_except_0 = list(range(1, n_modes)) 
@@ -206,36 +230,40 @@ def reconstruct_tensor(U, shape):
     return m
 
 
-def prox_map(xi, alpha, tau):
+def prox_map(xi: cp.ndarray, alpha: float,
+             tau: float) -> cp.ndarray:
     """Apply the proximal operator for the ADMM z-update.
 
     Args:
-        xi (cupy.ndarray): Input vector.
-        alpha (float): Proximal parameter.
-        tau (float): Quantile parameter.
+        xi: Input vector.
+        alpha: Proximal parameter.
+        tau: Quantile parameter.
 
     Returns:
-        cupy.ndarray: Vector after applying the proximal operator.
+        Vector after applying the proximal operator.
     """
     low = (tau - 1)/alpha 
     high = tau/alpha 
 
     return xi - cp.maximum(low, cp.minimum(xi, high)) 
 
-def global_operator(vec, gram, q_u, psi, sigma, rank, mode_size):
+def global_operator(vec: cp.ndarray, gram: cp.ndarray, 
+                    q_u: cp.ndarray, psi: float,
+                    sigma: float, rank: int,
+                    mode_size: int) -> cp.ndarray:
     """Apply the global linear operator used by CG solver.
 
     Args:
-        vec (cupy.ndarray): Vector to be multiplied.
-        gram (cupy.ndarray): One (rank, rank) matrix per mode index.
-        q_u (cupy.ndarray): Inverse covariance for the current mode.
-        psi (float): Global regularisation parameter.
-        sigma (float): ADMM penalty parameter.
-        rank (int): CP rank.
-        mode_size (int): Size of the current mode.
+        vec: Vector to be multiplied.
+        gram: One (rank, rank) matrix per mode index.
+        q_u: Inverse covariance for the current mode.
+        psi: Global regularisation parameter.
+        sigma: ADMM penalty parameter.
+        rank: CP rank.
+        mode_size: Size of the current mode.
 
     Returns:
-        cupy.ndarray: The operator applied to vec
+        The operator applied to vec
     """
     x = vec.reshape(rank, mode_size, order='F') 
     a_p1 = sigma*(gram @ x.T[:, :, None])[:, :, 0].T 
@@ -336,112 +364,6 @@ class GlobalBlock:
                 return sweep, True, cg_failures
 
         return cfg.inner_maxiter, False, cg_failures
-
-def global_admm(q_u, kr_u, mask_matrix_t, yr_tilde, priorvalue, z, theta,
-                psi, sigma, inner_maxiter, tau, rank, sum_obs, cg_maxiter, 
-                rel_tol, abs_tol, verbose=False):
-    """Update a latent factor matrix using the ADMM algorithm.
-
-    Args:
-        q_u (cupy.ndarray): Covariance regulated matrix for the current mode.
-        kr_u (cupy.ndarray): Khatri-Rao product of the latent factor matrices.
-        mask_matrix_t (cupy.ndarray): Transposed boolean obervation matrix.
-        yr_tilde (cupy.ndarray): Fixed tensor term for the current mode update.
-        priorvalue (cupy.ndarray): Previous latent factor estimate used as the initial guess.
-        z (cupy.ndarray): ADMM auxiliary variable.
-        theta (cupy.ndarray): ADMM Lagrange multiplier variable.
-        psi (float): Global regularisation parameter.
-        sigma (float): ADMM penalty parameter.
-        inner_maxiter (int): Maximum number of ADMM iterations.
-        tau (float): Quantile parameter.
-        rank (int): CP rank.
-        sum_obs (int): Number of observed tensor entries.
-        cg_maxiter (int): Maximum number of CG iterations.
-        rel_tol (float): Relative convergence tolerance.
-        abs_tol (float): Absolute convergence tolerance.
-        verbose (bool): Whether to print optimisation diagnostics.
-
-    Returns:
-        u (cupy.ndarray): Updated latent factor vector.
-        z (cupy.ndarray): Updated auxiliary variabel.
-        theta (cupy.ndarray): Updated Lagrange multiplier variable.
-        j + 1 (int): Number of ADMM iterations performed.
-        converged (bool): Whether the ADMM algorithm converged.
-        gcg_nonconverged (int): Number of non-converged CG solves.
-    """
-    mode_size = yr_tilde.shape[1] 
-    x0 = priorvalue.copy() 
-    kr_u_t = kr_u.T 
-    dtype = yr_tilde.dtype
-    pairs = (kr_u[:, :, None]*kr_u[:, None, :]).reshape(-1, rank*rank)
-    gram = (mask_matrix_t.T.astype(dtype) @ pairs).reshape(mode_size, rank, rank)
-
-    def matvec(vec): 
-        return global_operator(vec, gram, q_u, psi, sigma, rank, mode_size) 
-
-    operator = linalg.LinearOperator((rank*mode_size, rank*mode_size),
-                                     matvec=matvec, 
-                                     dtype=dtype)
-     
-    assert inner_maxiter > 0, "global_admm requires at least one ADMM sweep."
-
-    converged = False
-    gcg_nonconverged = 0
-
-    # ---- Diagnostics ----
-    if verbose:
-        print(f"z_norm={cp.linalg.norm(z)}",
-              f"eta_norm={cp.linalg.norm(theta)}", 
-              f"yr_tilde_norm={cp.linalg.norm(yr_tilde)}")
-
-    # ----- ADMM -----
-    for j in range(inner_maxiter):
-        z_prev = z.copy()
-
-        # ----- u-update -----
-        bmat = sigma*(yr_tilde - z) + theta 
-        bmat = kr_u_t @ (mask_matrix_t * bmat)
-        b = bmat.ravel(order='F')
-        u, info = linalg.cg(operator, b, x0=x0, atol=1e-4, maxiter=cg_maxiter) 
-
-        if info != 0:
-            gcg_nonconverged += 1
-
-        if verbose:
-            print(f"[global_admm] sweep {j}: CG info={info}"
-                  f"u_norm={cp.linalg.norm(u)}")
-            
-        x0 = u 
-        umat = u.reshape(rank, mode_size, order='F') 
-        temp = kr_u @ umat 
-        temp = mask_matrix_t*temp 
-
-        # ----- z-update -----
-        phi = yr_tilde - temp + (theta/sigma) 
-        alpha = sum_obs * sigma 
-        z = prox_map(phi, alpha, tau) 
-
-        # ----- theta-update -----
-        res_pri = temp + z - yr_tilde 
-        theta = theta - sigma*(temp + z - yr_tilde)
-
-        # ----- Convergence checks -----
-        res_temp = kr_u_t @ (mask_matrix_t*(z - z_prev))
-        res_dual = sigma*res_temp 
-
-        eps_pri = (cp.sqrt(sum_obs)*abs_tol 
-                   + rel_tol*max(cp.linalg.norm(temp), 
-                                 cp.linalg.norm(z), 
-                                 cp.linalg.norm(yr_tilde))) 
-        eps_dual = (cp.sqrt(rank*mode_size)*abs_tol 
-                    + rel_tol*cp.linalg.norm(kr_u_t @ theta)) 
-        
-        if (cp.linalg.norm(res_pri) <= eps_pri and 
-            cp.linalg.norm(res_dual) <= eps_dual):
-            converged = True
-            break
-
-    return u, z, theta, j + 1, converged, gcg_nonconverged
 
 def kronecker_mvm(kr_u, vec, shape):
     """Apply a Kronecker-structured matrix-vector product.
