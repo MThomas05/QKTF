@@ -244,11 +244,10 @@ def global_admm(q_u, kr_u, mask_matrix_t, yr_tilde, priorvalue, z, theta,
     kr_u_t = kr_u.T 
     dtype = yr_tilde.dtype
     pairs = (kr_u[:, :, None]*kr_u[:, None, :]).reshape(-1, rank*rank)
-    gram = (mask_matrix_t.astype(dtype) @ pairs).reshape(mode_size, rank, rank)
+    gram = (mask_matrix_t.T.astype(dtype) @ pairs).reshape(mode_size, rank, rank)
 
     def matvec(vec): 
-        return global_operator(vec, mask_matrix_t, kr_u, kr_u_t,
-                               q_u, psi, sigma, rank, mode_size) 
+        return global_operator(vec, gram, q_u, psi, sigma, rank, mode_size) 
 
     operator = linalg.LinearOperator((rank*mode_size, rank*mode_size),
                                      matvec=matvec, 
@@ -468,7 +467,7 @@ def qktf(I, Omega,
 
     if I.shape != Omega.shape:
         raise ValueError("I and Omega must have the same shape")
-    if R > 1:
+    if R < 1:
         raise ValueError("R must be at least 1")
     if not 0 < tau < 1:
         raise ValueError("tau must be between 0 and 1")
@@ -623,9 +622,9 @@ def qktf(I, Omega,
             'l_sweeps': ('-' if l_sweeps is None else l_sweeps)
         })
         
-        if cp.isnan(tol) or cp.isinf(tol): 
-            pbar.set_postfix({'tol': f'{tol:.2e}', 'epoch': iter})
-            break
+        if not cp.isfinite(tol):
+            pbar.close()
+            raise FloatingPointError(f"QKTF diverged at iteration {iter}")
         
         if (tol < epsilon and iter > K0) or (iter >= max_iter):
             pbar.close()
