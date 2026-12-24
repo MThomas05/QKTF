@@ -295,7 +295,7 @@ class GlobalBlock:
     def __init__(self, mask_t: cp.ndarray, q_u: cp.ndarray, 
                  u0: cp.ndarray, num_obs: int, 
                  config: QKTFConfig) -> None:
-        """"Initialises teh variables for global ADMM update.
+        """"Initialises the variables for global ADMM update.
         
         Args:
             mask_t: Transposed mask unfolding, shape (N/I_d, I_d).
@@ -380,32 +380,28 @@ class GlobalBlock:
                                           target_norm))
             eps_dual = (np.sqrt(size)*cfg.abs_tol
                         + cfg.rel_tol*cp.linalg.norm(kr_u_t @ self.theta))
+
             if (cp.linalg.norm(res_pri) <= eps_pri
                 and cp.linalg.norm(res_dual) <= eps_dual):
                 return sweep, True, cg_failures
 
         return cfg.inner_maxiter, False, cg_failures
 
-def kronecker_mvm(kr_u, vec, shape):
-    """Apply a Kronecker-structured matrix-vector product.
-
-    Args:
-        kr_u (list): List of covariance matrices for local operator.
-        vec (cupy.ndarray): Input vector.
-        shape (tuple): shape of original tensor.
+def kronecker_mvm(covariances: list[csr_matrix], vec: cp.ndarray,
+                  shape: np.ndarray) -> cp.ndarray:
+    """Multiply a vector by a Kronecker product of covariances.
     
+    Args:
+        covariances: Covariance matrix for each mode, shape (I_d, I_d).
+        vec: Column-major vectorised tensor, shape (N, ).
+        shape: Size of each mode.
+        
     Returns:
-        cupy.ndarray: Vectorised result of the Kronecker matrix-vector product.
-    """
-    D = len(shape) 
-    x = vec.reshape(shape, order = 'F') 
-
-    for d in range(D-1, -1, -1): 
-        x_unfold = unfold(x, d) 
-        x_unfold = kr_u[d] @ x_unfold 
-        x = fold(x_unfold, shape, d) 
-
-    return x.ravel(order = 'F')
+        The product, shape (N, )."""
+    x = vec.reshape(shape, order='F')
+    for d, covariance in enumerate(covariances):
+        x = fold(covariance @ unfold(x, d), shape, d)
+    return x.ravel(order='F')
 
 def local_operator(vec, pos_obs, kr_u, 
                    gamma, lambda_, N, 
@@ -427,6 +423,35 @@ def local_operator(vec, pos_obs, kr_u,
     buffer[pos_obs] = vec 
     Ap = kronecker_mvm(kr_u, buffer, N) 
     return lambda_ * Ap[pos_obs] + ((gamma/total_data)*vec)
+
+class LocalBlock:
+    """ADMM udpate for the local component.
+    """
+
+    def __init__(self, covariances: list[csr_matrix],
+                 pos_obs, shape, config):
+        """Initialises the variables for the local ADMM update.
+        
+        Args:
+            covariances: Sparse, tapered covariance for each mode,
+                         shape (I_,d I_d).
+            pos_obs: Positions of the observed entries.
+            shape: Size of each mode.
+            config: Settings for the run.
+        """
+        self.covariances = covariances
+        self.pos_obs = pos_obs
+        self.shape = shape
+        self.config = config
+        self.num_obs = pos_obs.shape[0]
+        self.total_data = int(np.prod(shape))
+        self.w = cp.zeros(self.num_obs)
+        self.x = cp.zeros(self.num_obs)
+        self.xi = cp.zeros(self.num_obs)
+        self.buffer = cp.zeros(self.total_data)
+
+        def _matvec(self, vec):
+            return local_operator(vec, self.pos_obs, self.covariances)
 
 def local_admm(lambda_, gamma, w_prior, xi, x, Kr, pos_obs, total_data, YR_tilde,
                inner_maxiter, tau, cg_maxiter, rel_tol, abs_tol, verbose=False):
