@@ -397,32 +397,36 @@ def kronecker_mvm(covariances: list[csr_matrix], vec: cp.ndarray,
         shape: Size of each mode.
         
     Returns:
-        The product, shape (N, )."""
+        The product, shape (N, ).
+    """
     x = vec.reshape(shape, order='F')
     for d, covariance in enumerate(covariances):
         x = fold(covariance @ unfold(x, d), shape, d)
     return x.ravel(order='F')
 
-def local_operator(vec, pos_obs, kr_u, 
-                   gamma, lambda_, N, 
-                   total_data, buffer=None):
-    """Constructs the local linear operator used in the local ADMM algorithm.
-
+def local_operator(vec: cp.ndarray, pos_obs:tuple[cp.ndarray],
+                   covariances: list[csr_matrix], gamma: float,
+                   lambda_: float, shape: np.ndarray, total_data: int,
+                   buffer: cp.ndarray) -> cp.ndarray:
+    """Multiply a vector by the matrix of the local-w update.
+    
     Args:
-        vec (cupy.ndarray): vector to be multiplied by the local linear operator.
-        pos_obs (list): list of observed entries.
-        kr_u (list): list of covariance matrices for the local linear operator.
-        gamma (float): covariance regularisation parameter.
-        lambda_ (float): local ADMM penalty parameter.
-        N (int): number of total entries.
-
+        vec: Vector to be multiplied, shape (num_obs, ).
+        pos_obs: Positions of the observed entries.
+        covariances: Covariance matrix for each mode, shape (I_d, I_d).
+        gamma: Local regularisation parameter.
+        lambda_: ADMM penalty parameter of the local update.
+        shape: Size of each mode.
+        total_data: Total number of entires in the tensor, N.
+        buffer: Work array, shape (N, ).
+        
     Returns:
-        cupy.ndarray: linear operator used in the Conjugate Gradient method for the local ADMM optimisation steps of the QKTF algorithm. 
+        The operator appliedto vec, shape (num_obs, ).
     """
     buffer[:] = 0.0
-    buffer[pos_obs] = vec 
-    Ap = kronecker_mvm(kr_u, buffer, N) 
-    return lambda_ * Ap[pos_obs] + ((gamma/total_data)*vec)
+    buffer[pos_obs] = vec
+    product = kronecker_mvm(covariances, buffer, shape)
+    return lambda_*product[pos_obs] + (gamma/total_data)*vec
 
 class LocalBlock:
     """ADMM udpate for the local component.
