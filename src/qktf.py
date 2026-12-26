@@ -1,4 +1,4 @@
-""""Quantile Kernelised Tensor Factorisation (QKTF).
+"""Quantile Kernelised Tensor Factorisation (QKTF).
 
 Tensor completion using a low-rank global component and a locally
 correlated reisudal, fitted under the quantile (pinball) loss by ADMM.
@@ -453,89 +453,80 @@ class LocalBlock:
         self.x = cp.zeros(self.num_obs)
         self.xi = cp.zeros(self.num_obs)
         self.buffer = cp.zeros(self.total_data)
+        self.component = cp.zeros(self.shape)
+        self.operator = linalg.LinearOperator((self.num_obs, self.num_obs),
+                                              matvec=self._matvec, dtype=cp.float64)
 
-        def _matvec(self, vec):
-            return local_operator(vec, self.pos_obs, self.covariances)
+        def _matvec(self, vec: cp.ndarray) -> cp.ndarray:
+            """Mutliply a vector by the matrix of the local CG system.
+            
+            Args:
+                vec: Vector to be multiplied, shape (num_obs, ).
+            
+            Returns:
+                The operator applied to vec, shape (num_obs, ).
+            """
+            return local_operator(vec, self.pos_obs, self.covariances,
+                                  self.config_gamma, self.config.lambda_,
+                                  self.shape, self.total_data,
+                                  buffer=self.buffer)
+                                
+        def update(self, target: cp.ndarray) -> tuple[int, bool, int]:
+            """Run ADMM, updating w, x, xi, and component in place.
 
-def local_admm(lambda_, gamma, w_prior, xi, x, Kr, pos_obs, total_data, YR_tilde,
-               inner_maxiter, tau, cg_maxiter, rel_tol, abs_tol, verbose=False):
-    """
-    Local ADMM algorithm for updating the local tensor in the QKTF algorithm.
+            Args:
+                target: Centred data with the global component removed,
+                        with the shape of the full tensor.
+            
+            Returns:
+                sweeps: Number of ADMM sweeps performed.
+                converged: Whether both residuals met their tolerances.
+                cg_failures: Number of CG solves that did not converge.
+            """
+            cfg = self.config
+            lam = cfg.lambda_
+            y_obs = target.ravel(order='F')[self.pos_obs]
+            y_norm = cp.linalg.norm(y_obs)
+            cg_failures, converged = 0, False
 
-    Args:
-        lambda_ (float): local ADMM penalty parameter.
-        gamma (float): covariance regularisation parameter.
-        priorvalue (ndarray): previous iteration of local tensor - used as a warm start.
-        a (ndarray): auxiliary variable.
-        v (ndarray): Lagrangian multiplier.
-        Kr (list): list of covariance matrices for local component.
-        pos_obs (ndarray): ndarray containing positions where data is not missing.
-        total_data (int): number of total data entries.
+            for sweep in range(1, cfh.inner_maxiter + 1):
+                x_prev = self.x
 
-    Returns:
-        r_obs (ndarray): updated local tensor after local ADMM algorithm of QKTF algorithm.
-        a_vec (ndarray): updated auxiliary variable after local ADMM algorithm of QKTF algorithm.
-        v_vec (ndarray): updated Lagrangian multiplier after local ADMM algorithm of QKTF algorithm.
-        info: CG convergence info.
-    """
-    N = np.array(YR_tilde.shape) 
-    n_obs = pos_obs[0].shape[0] 
-    Y_obs = (YR_tilde.ravel(order = 'F'))[pos_obs[0]]
-    x0 = w_prior.copy() 
+                # w-update
+                b = lam*(y_obs - self.x) + self.xi
+                self.w, info = linalg.cg(self.operator, b, x0=self.w,
+                                        atol=cfg.cg_tol,
+                                        maxiter=cfg.cg_maxiter)
+                if info != 0:
+                    cg_failures += 1
+                self.buffer[self.pos_obs] = self.w
+                r = kronecker_mvm(self.covariances, self.buffer, self.shape)
+                r_obs = r[self.pos_obs]
 
-    w_full = cp.zeros(total_data, dtype=Y_obs.dtype) 
+                # x-update
+                self.x = prox_map(y_obs - r_obs + self.xi/lam,
+                                  self.num_obs*lam, cfg.tau)
 
-    def matvec(vec): 
-        return local_operator(vec, pos_obs, Kr,
-                              gamma, lambda_, N,
-                              total_data, buffer=w_full)
+                # xi-update
+                res_pri = r_obs + self.x - y_obs
+                self.xi = self.xi - lam*res_pri
 
-    ar = linalg.LinearOperator((n_obs, n_obs), 
-                               matvec=matvec, 
-                               dtype=Y_obs.dtype)
+                # convergence
+                res_dual = lam*(self.x - x_prev)
+                eps_pri = (np.sqrt(self.num_obs)*cfg.abs_tol
+                           + cfg.rel_tol*max(cp.linalg.norm(r_obs),
+                                             cp.linalg.norm(self.x),
+                                             y_norm))
+                eps_dual = (np.sqrt(self.total_data)*cfg.abs_tol
+                            cfg.rel_tol*cp.linalg.norm(self.xi))
 
-    assert inner_maxiter > 0, "local_admm requires at least one ADMM sweep"
-
-    # ----- ADMM iterations -----
-    converged = False
-    lcg_nonconverged = 0
-    for j in range(inner_maxiter):
-        x_prev = x.copy() 
-
-        # ----- CG solve -----
-        b = lambda_ * (Y_obs - x) + xi
-        w, info = linalg.cg(ar, b, x0=x0, atol=1e-4, maxiter=cg_maxiter) 
-        if info != 0:
-            lcg_nonconverged += 1
-        x0 = w
-        w_full[:] = 0.0
-        w_full[pos_obs] = w
-        r = kronecker_mvm(Kr, w_full, N)
-        r_obs = r[pos_obs] 
-
-        # ----- Dual update -----
-        alpha = n_obs * lambda_ 
-        x = prox_map(Y_obs - r_obs + (xi/lambda_), alpha, tau) 
-    
-        # ----- Lagrangian update -----
-        xi = xi - lambda_ * (r_obs + x - Y_obs)
-
-        # ----- Convergence checks -----
-        res_pri = r_obs + x - Y_obs
-        res_dual = lambda_*(x - x_prev)
-        eps_pri = (cp.sqrt(n_obs)*abs_tol 
-                  + rel_tol*cp.maximum(cp.maximum(cp.linalg.norm(r_obs), 
-                                        cp.linalg.norm(x)), 
-                                        cp.linalg.norm(Y_obs)))
-        eps_dual = (cp.sqrt(total_data)*abs_tol 
-                   + rel_tol*cp.linalg.norm(xi))
-        
-        if (cp.linalg.norm(res_pri) <= eps_pri and 
-            cp.linalg.norm(res_dual) <= eps_dual):
-            converged = True
-            break
-
-    return r.ravel(order='F'), w, x, xi, j+1, converged, lcg_nonconverged
+                if (cp.linalg.norm(res_pri) <= eps_pri
+                    and cp.linalg.norm(res_dual) <= eps_dual):
+                    converged = True
+                    break
+            
+            self.component = r.reshape(self.shape, order='F')
+            return sweep, converged, cg_failures
 
 def qktf(I, Omega, 
          lengthscaleU: list, lengthscaleR: list, 
